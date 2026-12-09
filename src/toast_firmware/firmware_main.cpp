@@ -401,7 +401,10 @@ void loadScale(uint8_t s) {
 int8_t resolveLadder(int16_t target, int8_t oldK, uint8_t oldLen) {
   int16_t lo = ladderMin, hi = ladderMax;
   while (lo < hi) {
-    const int16_t mid = (lo + hi) / 2;
+    // Не (lo + hi) / 2: для отрицательных индексов C++ округляет к нулю,
+    // mid становится равен hi, и hi = mid зацикливает поиск навсегда
+    // (тоника выше C + кнопка в самом низу + смена скейла = зависание).
+    const int16_t mid = lo + (hi - lo) / 2;
     if (ladderNote(mid) < target) lo = mid + 1;
     else hi = mid;
   }
@@ -422,43 +425,45 @@ int8_t resolveLadder(int16_t target, int8_t oldK, uint8_t oldLen) {
   return lowerPhase <= upperPhase ? lower : upper;
 }
 
-void resolveKeyLayout(const int8_t *oldSteps, uint8_t oldLen) {
-  for (uint8_t j = 0; j < N_NOTE_KEYS; j++) {
-    const int16_t target = rootPC + keyRelSemitone[j];
-    keyLadder[j] = resolveLadder(target, oldSteps[j], oldLen);
+// Ближайшая ступень ищется каждой кнопке независимо, поэтому соседние якоря
+// (C# и D, если в скейле нет C#) прилипали к одной ноте. Идём по кнопкам в
+// порядке якорей и не даём следующей сесть на ту же или более низкую ступень.
+// Равные якоря — намеренный дубль пользователя, его сохраняем.
+void enforceDistinctKeys() {
+  uint8_t order[N_NOTE_KEYS];
+  for (uint8_t i = 0; i < N_NOTE_KEYS; i++) {
+    uint8_t k = i;
+    while (k && keyRelSemitone[order[k - 1]] > keyRelSemitone[i]) {
+      order[k] = order[k - 1];
+      k--;
+    }
+    order[k] = i;
+  }
+  for (uint8_t i = 1; i < N_NOTE_KEYS; i++) {
+    const uint8_t cur = order[i], prev = order[i - 1];
+    if (keyRelSemitone[cur] == keyRelSemitone[prev]) {
+      keyLadder[cur] = keyLadder[prev];
+    } else if (keyLadder[cur] <= keyLadder[prev] &&
+               keyLadder[prev] < ladderMax) {
+      keyLadder[cur] = (int8_t)(keyLadder[prev] + 1);
+    }
   }
 }
 
-void changeScale(uint8_t s) {
+// Смена скейла и смена тоники — одна операция: каждая кнопка ищет ступень,
+// ближайшую к своему якорю. Якоря отсчитаны от тоники, поэтому при смене
+// тоники цель попадает ровно в ту же ступень транспонированного скейла.
+void relayoutKeys(uint8_t s, uint8_t r) {
   int8_t oldSteps[N_NOTE_KEYS];
   memcpy(oldSteps, keyLadder, sizeof(oldSteps));
   const uint8_t oldLen = curScale.len;
-  loadScale(s);
-  resolveKeyLayout(oldSteps, oldLen);
-  neoState = NEO_INVALID;
-}
-
-void changeRoot(uint8_t r) {
-  int8_t oldSteps[N_NOTE_KEYS];
-  memcpy(oldSteps, keyLadder, sizeof(oldSteps));
   rootPC = r;
-  updateLadderBounds();
+  loadScale(s);
   for (uint8_t j = 0; j < N_NOTE_KEYS; j++) {
-    int16_t step = oldSteps[j];
-    int16_t relative = ladderNote(step) - rootPC;
-    const uint8_t halfPeriod = curScale.period / 2;
-    while (relative + halfPeriod < keyRelSemitone[j]) {
-      step += curScale.len;
-      relative += curScale.period;
-    }
-    while (relative - halfPeriod > keyRelSemitone[j]) {
-      step -= curScale.len;
-      relative -= curScale.period;
-    }
-    while (step < ladderMin) step += curScale.len;
-    while (step > ladderMax) step -= curScale.len;
-    keyLadder[j] = (int8_t)step;
+    keyLadder[j] =
+        resolveLadder(rootPC + keyRelSemitone[j], oldSteps[j], oldLen);
   }
+  enforceDistinctKeys();
   neoState = NEO_INVALID;
 }
 
@@ -1758,10 +1763,13 @@ void assignKeyNote(uint8_t j, uint16_t filt) {
       (uint16_t)(((uint32_t)filt * ladderSize) >> 10);
   int16_t k = (int16_t)(ladderMin + (int16_t)ladderOffset);
   if (k > ladderMax) k = ladderMax;
-  const int8_t rel = (int8_t)(ladderNote(k) - rootPC);
-  if (k == keyLadder[j] && rel == keyRelSemitone[j]) return;
+  if (k == keyLadder[j]) return;
   keyLadder[j] = (int8_t)k;
-  keyRelSemitone[j] = rel;
+  // Ручное назначение фиксирует ВСЮ текущую раскладку как намерение, иначе
+  // нетронутые кнопки помнили бы старые якоря и круг скейлов X→…→X сдвигал их.
+  for (uint8_t q = 0; q < N_NOTE_KEYS; q++) {
+    keyRelSemitone[q] = (int8_t)(ladderNote(keyLadder[q]) - rootPC);
+  }
   markSettingsDirty();
   char b[20], nm[5];
   uint8_t pn = playedNote(j);
@@ -1824,7 +1832,7 @@ void updatePots() {
             uint16_t hi =
                 (uint16_t)(((uint32_t)(s + 1) << 10) / N_SCALES);
             if (f >= lo + 3 && f + 3 < hi) {
-              changeScale(s);
+              relayoutKeys(s, rootPC);
               if (!swapLayers) latchNoteAssignmentPots();
               markSettingsDirty();
               setOverlay(curScale.name);
@@ -1869,7 +1877,7 @@ void updatePots() {
           uint8_t r = (uint8_t)(((uint32_t)f * 12) >> 10);
           if (r >= 12) r = 11;
           if (r != rootPC) {
-            changeRoot(r);
+            relayoutKeys(scaleIdx, r);
             if (!swapLayers) latchNoteAssignmentPots();
             markSettingsDirty();
             *putStr(putStr(b, "ROOT "), NOTE_NAMES[rootPC]) = 0;
