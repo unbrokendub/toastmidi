@@ -125,8 +125,10 @@ const uint8_t CHORD_PROFILES[CHORD_PROFILE_COUNT][CHORD_VOICES] PROGMEM = {
   {0, 4, 8, 12, 16, 20},                      // Quintal
 };
 
-const uint16_t QUALITY_MASKS[8] PROGMEM = {
-  0x091, 0x089, 0x491, 0x891, 0x489, 0x049, 0x449, 0x111
+// Четыре тетрады от младшей к старшей хранят интервалы от корня в полутонах:
+// прима, терция, квинта и септима. 0xF в поле септимы обозначает трезвучие.
+const uint16_t QUALITY_TONES[] PROGMEM = {
+  0xF740, 0xF730, 0xA740, 0xB740, 0xA730, 0xF630, 0xA630, 0xF840
 };
 
 #define CHORD_DESC(rootOffset, quality) \
@@ -135,7 +137,7 @@ const uint8_t PROGRESSION_BANKS[CHORD_BANK_COUNT][N_NOTE_KEYS] PROGMEM = {
   {CHORD_DESC(0,Q_MAJ), CHORD_DESC(7,Q_MAJ), CHORD_DESC(9,Q_MIN), CHORD_DESC(5,Q_MAJ),
    CHORD_DESC(0,Q_MAJ), CHORD_DESC(7,Q_MAJ), CHORD_DESC(9,Q_MIN), CHORD_DESC(5,Q_MAJ)},
   {CHORD_DESC(2,Q_MIN7), CHORD_DESC(7,Q_DOM7), CHORD_DESC(0,Q_MAJ7), CHORD_DESC(9,Q_MIN7),
-   CHORD_DESC(2,Q_MIN7), CHORD_DESC(7,Q_DOM7), CHORD_DESC(0,Q_MAJ7), CHORD_DESC(9,Q_MIN7)},
+   CHORD_DESC(2,Q_HDIM7), CHORD_DESC(7,Q_DOM7), CHORD_DESC(0,Q_MIN), CHORD_DESC(8,Q_MAJ7)},
   {CHORD_DESC(0,Q_MAJ), CHORD_DESC(5,Q_MAJ), CHORD_DESC(5,Q_MIN), CHORD_DESC(0,Q_MAJ),
    CHORD_DESC(0,Q_MAJ), CHORD_DESC(5,Q_MAJ), CHORD_DESC(5,Q_MIN), CHORD_DESC(0,Q_MAJ)},
   {CHORD_DESC(10,Q_MAJ), CHORD_DESC(5,Q_MAJ), CHORD_DESC(0,Q_MAJ), CHORD_DESC(10,Q_MAJ),
@@ -439,12 +441,19 @@ void enforceDistinctKeys() {
     }
     order[k] = i;
   }
+  // Резервируем сверху по одной ступени для каждой более высокой цели.
+  // Равные якоря делят место, даже если PAD физически далеко друг от друга.
+  int8_t ceiling = ladderMax;
+  for (uint8_t i = N_NOTE_KEYS - 1; i > 0; i--) {
+    const uint8_t cur = order[i - 1], next = order[i];
+    if (keyRelSemitone[cur] != keyRelSemitone[next]) ceiling--;
+    if (keyLadder[cur] > ceiling) keyLadder[cur] = ceiling;
+  }
   for (uint8_t i = 1; i < N_NOTE_KEYS; i++) {
     const uint8_t cur = order[i], prev = order[i - 1];
     if (keyRelSemitone[cur] == keyRelSemitone[prev]) {
       keyLadder[cur] = keyLadder[prev];
-    } else if (keyLadder[cur] <= keyLadder[prev] &&
-               keyLadder[prev] < ladderMax) {
+    } else if (keyLadder[cur] <= keyLadder[prev]) {
       keyLadder[cur] = (int8_t)(keyLadder[prev] + 1);
     }
   }
@@ -1415,23 +1424,6 @@ uint8_t finishVoicing(int16_t *base, uint8_t count,
   return count;
 }
 
-uint8_t countMaskTones(uint16_t mask) {
-  uint8_t count = 0;
-  for (uint8_t pc = 0; pc < 12; pc++) {
-    if (mask & ((uint16_t)1 << pc)) count++;
-  }
-  return count;
-}
-
-uint8_t maskToneAt(uint16_t mask, uint8_t wanted) {
-  for (uint8_t pc = 0; pc < 12; pc++) {
-    if (!(mask & ((uint16_t)1 << pc))) continue;
-    if (!wanted) return pc;
-    wanted--;
-  }
-  return 0;
-}
-
 uint8_t wrapPitchClass(int16_t root);
 
 uint8_t buildScaleProfileChord(uint8_t key, uint8_t *out) {
@@ -1458,23 +1450,22 @@ uint8_t buildScaleProfileChord(uint8_t key, uint8_t *out) {
 uint8_t buildQualityChord(int16_t root, uint8_t quality, uint8_t *out) {
   if (quality > Q_AUG) return 0;
   chordCaption = (uint8_t)(quality << 4) | wrapPitchClass(root);
-  const uint16_t mask = pgm_read_word(&QUALITY_MASKS[quality]);
-  const uint8_t toneCount = countMaskTones(mask);
+  const uint16_t tones = pgm_read_word(&QUALITY_TONES[quality]);
+  const uint8_t seventh = tones >> 12;
+  const uint8_t toneCount = seventh == 0xF ? 3 : 4;
   uint8_t target = chordVoiceCount;
   if (target < 3) target = 3;
   if (target > CHORD_VOICES) target = CHORD_VOICES;
   int16_t work[CHORD_VOICES];
-  if (target == 3 && toneCount == 4) {
-    work[0] = root + maskToneAt(mask, 0);
-    work[1] = root + maskToneAt(mask, 1);
-    work[2] = root + maskToneAt(mask, 3);       // root, third, seventh
-  } else {
-    uint8_t ordinal = 0;
-    int16_t octave = 0;
-    for (uint8_t v = 0; v < target; v++) {
-      work[v] = root + maskToneAt(mask, ordinal) + octave;
-      if (++ordinal == toneCount) { ordinal = 0; octave += 12; }
-    }
+  work[0] = root;
+  work[1] = root + ((tones >> 4) & 0xF);
+  work[2] = root + ((tones >> 8) & 0xF);
+  if (toneCount == 4) {
+    if (target == 3) work[2] = root + seventh;  // трёхголосный shell
+    else work[3] = root + seventh;
+  }
+  for (uint8_t v = toneCount; v < target; v++) {
+    work[v] = work[v - toneCount] + 12;
   }
   return finishVoicing(work, target, 12, out);
 }
@@ -1501,7 +1492,8 @@ void resetNeoState() {
 
 void seedNeoFromQuality(int16_t root, uint8_t quality) {
   bool minor;
-  if (quality == Q_MIN || quality == Q_MIN7) minor = true;
+  // Для m7b5 следующая P/R/L-операция начинается с минорной триады от его корня.
+  if (quality == Q_MIN || quality == Q_MIN7 || quality == Q_HDIM7) minor = true;
   else if (quality == Q_MAJ || quality == Q_MAJ7 || quality == Q_DOM7) minor = false;
   else return;
   neoState = wrapPitchClass(root);
@@ -1763,13 +1755,10 @@ void assignKeyNote(uint8_t j, uint16_t filt) {
       (uint16_t)(((uint32_t)filt * ladderSize) >> 10);
   int16_t k = (int16_t)(ladderMin + (int16_t)ladderOffset);
   if (k > ladderMax) k = ladderMax;
-  if (k == keyLadder[j]) return;
+  const int8_t relative = (int8_t)(ladderNote(k) - rootPC);
+  if (k == keyLadder[j] && relative == keyRelSemitone[j]) return;
   keyLadder[j] = (int8_t)k;
-  // Ручное назначение фиксирует ВСЮ текущую раскладку как намерение, иначе
-  // нетронутые кнопки помнили бы старые якоря и круг скейлов X→…→X сдвигал их.
-  for (uint8_t q = 0; q < N_NOTE_KEYS; q++) {
-    keyRelSemitone[q] = (int8_t)(ladderNote(keyLadder[q]) - rootPC);
-  }
+  keyRelSemitone[j] = relative;
   markSettingsDirty();
   char b[20], nm[5];
   uint8_t pn = playedNote(j);
